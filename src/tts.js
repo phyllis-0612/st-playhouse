@@ -1,3 +1,4 @@
+import { buildFishBody, fishSpeech } from './fish.js';
 import { joinApiUrl, sha1 } from './utils.js';
 import { ELEVENLABS_AUDIO_TAGS, normalizeTtsEmotion, SPEECH_28_SOUND_TAGS, supportsElevenLabsTags, supportsSpeech28SoundTags } from './constants.js';
 import { applySoundEffects } from './director.js';
@@ -53,7 +54,9 @@ export function classifyTtsError({ httpStatus = 0, statusCode = 0, message = '',
     const http = Number(httpStatus) || 0;
     let kind = 'request';
     let retryable = false;
-    if (provider === 'elevenlabs' && /quota|credit|subscription|balance|额度|余额/.test(text)) {
+    if (provider === 'fish' && http === 402) {
+        kind = 'quota';
+    } else if (provider === 'elevenlabs' && /quota|credit|subscription|balance|额度|余额/.test(text)) {
         kind = 'quota';
     } else if (!http && !code && /network|fetch|load failed|连接|网络|timeout|超时/.test(text)) {
         kind = 'network'; retryable = true;
@@ -80,6 +83,12 @@ export function classifyTtsError({ httpStatus = 0, statusCode = 0, message = '',
         labels.server = 'ElevenLabs 服务暂时异常';
         labels.auth = 'ElevenLabs 密钥或权限无效';
         labels.quota = 'ElevenLabs 额度或用量受限';
+    }
+    if (provider === 'fish') {
+        labels.server = '鱼声服务暂时异常';
+        labels.auth = '鱼声密钥无效或缺少合成权限';
+        labels.quota = '鱼声免费档受限，已停止，未切换付费模型';
+        labels.request = '鱼声合成失败';
     }
     return { kind, retryable, label: labels[kind], httpStatus: http, statusCode: code, rawMessage: String(message || '') };
 }
@@ -109,6 +118,7 @@ export function effectiveTtsText(segment, model) {
 }
 
 export function buildTtsBody(segment, settings) {
+    if (settings.provider === 'fish') return buildFishBody(segment, settings);
     if (settings.provider === 'elevenlabs') return buildElevenLabsBody(segment, settings);
     const model = settings.model || 'speech-2.8-hd';
     const speed = Math.min(2, Math.max(0.5, Number(segment.speed || 1) * Number(settings.globalSpeed || 1)));
@@ -226,11 +236,25 @@ export class MiniMaxAdapter {
     }
 }
 
+export class FishAdapter {
+    constructor(settings) { this.settings = settings; }
+
+    async synthesize(segment, { signal } = {}) {
+        try {
+            return await fishSpeech(segment, this.settings, signal);
+        } catch (error) {
+            if (signal?.aborted || error.name === 'AbortError') throw error;
+            throw ttsError(error.message, { provider: 'fish', httpStatus: error.httpStatus });
+        }
+    }
+}
+
 export class TtsService {
     constructor(settings, cache, options = {}) {
         this.settings = settings;
         this.cache = cache;
-        this.adapter = settings.provider === 'elevenlabs' ? new ElevenLabsAdapter(settings) : new MiniMaxAdapter(settings);
+        this.adapter = settings.provider === 'fish' ? new FishAdapter(settings)
+            : settings.provider === 'elevenlabs' ? new ElevenLabsAdapter(settings) : new MiniMaxAdapter(settings);
         this.semaphore = new Semaphore(settings.concurrency);
         this.effectiveConcurrency = this.semaphore.limit;
         this.retryDelays = options.retryDelays ?? RETRY_DELAYS;
@@ -238,6 +262,7 @@ export class TtsService {
 
     async keyFor(segment) {
         const body = buildTtsBody(segment, this.settings);
+        if (this.settings.provider === 'fish') return sha1(JSON.stringify(['fish', this.settings.model, body]));
         if (this.settings.provider !== 'elevenlabs') {
             return sha1([
                 body.text, segment.voiceId, body.voice_setting.speed, body.voice_setting.pitch,
@@ -273,7 +298,16 @@ export class TtsService {
         for (let attempt = 0; attempt <= this.retryDelays.length; attempt++) {
             attempts = attempt + 1;
             try {
-                const blob = await this.semaphore.use(() => this.adapter.synthesize(segment, { signal }));
+                const blob = await this.semaphore.use(() => {
+                    signal?.throwIfAborted();
+                    if (this.blocked) throw this.blocked;
+                    return this.adapter.synthesize(segment, { signal }).catch(error => {
+                        // Stop queued Fish requests on a key-wide failure. Never change models.
+                        if (this.settings.provider === 'fish' && ['auth', 'quota'].includes(error.kind)) this.blocked = error;
+                        throw error;
+                    });
+                });
+                signal?.throwIfAborted();
                 await this.cache?.put(audioKey, blob);
                 const clean = { ...base, audioKey, blob, cached: false, attempts };
                 delete clean.error;

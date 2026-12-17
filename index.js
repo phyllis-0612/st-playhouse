@@ -1,4 +1,5 @@
 import { extension_settings, renderExtensionTemplateAsync } from '../../../extensions.js';
+import { FISH_DELIVERY, cloneFishVoice, fishVoiceId, listFishVoices } from './src/fish.js';
 import { AudioCache } from './src/cache.js';
 import { activeTtsSettings, activeVoiceProfile, cloneDefaults, DIRECTOR_SCHEMA_VERSION, ELEVENLABS_AUDIO_TAGS, ELEVENLABS_MODELS, emotionOptionsForModel, mergeDefaultVoiceCatalog, MODULE_NAME, SETTINGS_KEY, supportsElevenLabsTags, supportsSpeech28SoundTags, VOICE_CATALOG_VERSION } from './src/constants.js';
 import { directSegments, listModels } from './src/director.js';
@@ -29,7 +30,8 @@ const $id = id => document.getElementById(id);
 const toast = (type, message, title = '梨园') => globalThis.toastr?.[type]?.(message, title) ?? console[type === 'error' ? 'error' : 'log'](`[${title}] ${message}`);
 const voiceProfile = () => activeVoiceProfile(settings);
 const ttsSettings = () => activeTtsSettings(settings);
-const ttsName = () => settings.tts.provider === 'elevenlabs' ? 'ElevenLabs' : 'MiniMax';
+const isFish = () => settings.tts.provider === 'fish';
+const ttsName = () => isFish() ? '鱼声' : settings.tts.provider === 'elevenlabs' ? 'ElevenLabs' : 'MiniMax';
 
 function saveSettings() {
     context().saveSettingsDebounced?.();
@@ -57,6 +59,7 @@ function loadSettings() {
     const previousCatalogVersion = Number(extension_settings[SETTINGS_KEY]?.voiceCatalogVersion) || 0;
     extension_settings[SETTINGS_KEY] = mergeDefaults(extension_settings[SETTINGS_KEY], cloneDefaults());
     settings = extension_settings[SETTINGS_KEY];
+    if (!['minimax', 'elevenlabs', 'fish'].includes(settings.tts.provider)) settings.tts.provider = 'minimax';
     if (previousCatalogVersion < VOICE_CATALOG_VERSION) mergeDefaultVoiceCatalog(settings);
 }
 
@@ -110,8 +113,13 @@ function setTarget(messageId) {
     if (!ids.length) messageId = -1;
     else if (!ids.includes(Number(messageId))) messageId = ids[ids.length - 1];
     if (targetMessageId !== Number(messageId)) {
+        pipelineController?.abort();
         regenerationController?.abort();
         activeCueEditorIndex = -1;
+        previewGeneration++;
+        previewActive = false;
+        readingQueueSnapshot = null;
+        player.setQueue([], settings.narrationMode);
     }
     targetMessageId = Number(messageId);
     renderTarget();
@@ -135,7 +143,9 @@ function renderTarget() {
         && saved?.directorSchemaVersion === DIRECTOR_SCHEMA_VERSION
         && saved?.ttsModel === activeTts.model
         && (saved?.ttsProvider || 'minimax') === activeTts.provider);
-    const segments = currentSegments.length && targetMessageId === Number($id('ph_track_view')?.dataset.messageId) ? currentSegments : savedMatchesSource ? saved?.segments : null;
+    const segments = currentSegments.length && targetMessageId === Number($id('ph_track_view')?.dataset.messageId)
+        ? currentSegments : savedMatchesSource && saved?.segments?.length
+            ? applyVoices(saved.segments, settings, getCardKey(message)) : null;
     if (segments?.length) {
         currentSegments = segments;
         $id('ph_target_status').textContent = `已分轨 · ${segments.length} 段 · ${new Set(segments.filter(item => item.speaker).map(item => item.speaker)).size} 人${segments.some(item => item.type === 'narration') ? ' + 旁白' : ''}`;
@@ -151,6 +161,7 @@ function renderTarget() {
 }
 
 function clearActiveTrack() {
+    activeCueEditorIndex = -1;
     pipelineController?.abort();
     regenerationController?.abort();
     previewGeneration++;
@@ -178,7 +189,7 @@ function renderSegments() {
     $id('ph_failed_summary').textContent = failed.length ? `${failed.length} 段合成失败` : '';
     $id('ph_cues').innerHTML = currentSegments.map((item, index) => {
         const state = item.regenerating ? (item.retryMessage || '生成中…') : item.error ? '重试' : item.blob ? '调整' : '等待';
-        return `<div role="listitem" tabindex="0" class="ph-cue ${index === player?.cursor ? 'ph-live' : ''} ${item.error ? 'ph-error' : ''}" data-index="${index}" data-hidden="${mode === 'dialogue' && item.type === 'narration'}" data-regenerating="${Boolean(item.regenerating)}" style="--seg-color:${speakerColor(item.speaker)}"><span class="ph-cue-color"></span><span class="ph-cue-who">${escapeHtml(item.speaker || '旁白')}</span><span class="ph-cue-text">${escapeHtml(item.text)}</span><button type="button" class="ph-cue-state" data-cue-action="${item.error ? 'retry' : 'edit'}" ${item.regenerating ? 'disabled' : ''}>${escapeHtml(state)}</button></div>`;
+        return `<div role="listitem" tabindex="0" class="ph-cue ${index === player?.cursor ? 'ph-live' : ''} ${item.error ? 'ph-error' : ''}" data-index="${index}" data-hidden="${mode === 'dialogue' && item.type === 'narration'}" data-regenerating="${Boolean(item.regenerating)}" style="--seg-color:${speakerColor(item.speaker)}"><span class="ph-cue-color"></span><span class="ph-cue-who">${escapeHtml(item.speaker || (item.type === 'dialogue' ? '未署名' : '旁白'))}</span><span class="ph-cue-text">${escapeHtml(item.text)}</span><button type="button" class="ph-cue-state" data-cue-action="${item.error ? 'retry' : 'edit'}" ${item.regenerating ? 'disabled' : ''}>${escapeHtml(state)}</button></div>`;
     }).join('');
     renderCueEditor();
     const newcomers = getNewSpeakers(currentSegments, settings, getCardKey());
@@ -197,15 +208,19 @@ function renderCueEditor() {
         ? currentSegments.filter(segment => segment.type === 'dialogue' && segment.speaker === item.speaker).length
         : 0;
     const request = buildTtsBody(item, ttsSettings());
-    if (settings.tts.provider === 'elevenlabs') {
+    if (isFish() || settings.tts.provider === 'elevenlabs') {
         const sameItem = editor.dataset.index === String(activeCueEditorIndex);
-        const tagOptions = ['', ...ELEVENLABS_AUDIO_TAGS]
+        const tags = isFish() ? FISH_DELIVERY : supportsElevenLabsTags(request.model_id) ? ELEVENLABS_AUDIO_TAGS : [];
+        const tagOptions = ['', ...tags]
             .map(tag => `<option value="${tag}" ${item.deliveryTag === tag ? 'selected' : ''}>${tag || '无标签 / 自动表现'}</option>`).join('');
-        const speedField = request.voice_settings.speed === undefined ? ''
-            : `<label class="ph-field"><span>段落语速</span><input data-cue-speed type="number" min="0.7" max="1.2" step="0.01" value="${Number(item.speed || 1).toFixed(2)}"></label>`;
+        const extraParams = isFish()
+            ? `<div><span>实际语速</span><strong>${request.prosody.speed.toFixed(2)}×</strong></div>`
+            : `<div><span>Stability</span><strong>${request.voice_settings.stability}</strong></div><div><span>Similarity</span><strong>${request.voice_settings.similarity_boost}</strong></div>`;
+        const speedField = !isFish() && request.voice_settings.speed === undefined ? ''
+            : `<label class="ph-field"><span>段落语速</span><input data-cue-speed type="number" min="${isFish() ? 0.5 : 0.7}" max="${isFish() ? 2 : 1.2}" step="0.01" value="${Number(item.speed || 1).toFixed(2)}"></label>`;
         editor.hidden = false;
         editor.dataset.index = String(activeCueEditorIndex);
-        editor.innerHTML = `<div class="ph-cue-editor-head"><div><strong>第 ${activeCueEditorIndex + 1} 段 · ${escapeHtml(item.speaker || '旁白')}</strong><small>${escapeHtml(item.text)}</small></div><button type="button" class="ph-cue-editor-close" data-cue-close aria-label="关闭调整">×</button></div>${item.error ? `<p class="ph-cue-error-detail">${escapeHtml(item.error)}</p>` : ''}<div class="ph-cue-params"><div><span>模型</span><strong>${escapeHtml(request.model_id)}</strong></div><div><span>音色</span><strong>${escapeHtml(item.voiceId)}</strong></div><div><span>Stability</span><strong>${request.voice_settings.stability}</strong></div><div><span>Similarity</span><strong>${request.voice_settings.similarity_boost}</strong></div></div><details class="ph-cue-request"><summary>实际送入 ElevenLabs 的文本</summary><pre>${escapeHtml(request.text)}</pre></details><div class="ph-grid-two ph-cue-controls"><label class="ph-field ph-span-two"><span>重新合成使用的音色</span><select data-cue-voice>${voiceOptions(item.voiceId, false)}</select></label><label class="ph-field"><span>表演标签</span><select data-cue-delivery>${tagOptions}</select></label>${speedField}</div><div class="ph-row"><button type="button" class="ph-btn ph-primary" data-regenerate-one>按以上参数重新生成</button>${sameSpeakerCount ? `<button type="button" class="ph-btn" data-regenerate-speaker>仅替换该角色音色 · ${sameSpeakerCount} 段</button>` : ''}</div><p class="ph-cue-scope">v4 不提供 speed 参数；切换模型后请重新分轨。更换音色会产生新的合成费用。</p>`;
+        editor.innerHTML = `<div class="ph-cue-editor-head"><div><strong>第 ${activeCueEditorIndex + 1} 段 · ${escapeHtml(item.speaker || (item.type === 'dialogue' ? '未署名' : '旁白'))}</strong><small>${escapeHtml(item.text)}</small></div><button type="button" class="ph-cue-editor-close" data-cue-close aria-label="关闭调整">×</button></div>${item.error ? `<p class="ph-cue-error-detail">${escapeHtml(item.error)}</p>` : ''}<div class="ph-cue-params"><div><span>模型</span><strong>${escapeHtml(ttsSettings().model)}</strong></div><div><span>音色</span><strong>${escapeHtml(item.voiceId)}</strong></div>${extraParams}</div><details class="ph-cue-request"><summary>实际送入${ttsName()}的文本</summary><pre>${escapeHtml(request.text)}</pre></details><div class="ph-grid-two ph-cue-controls"><label class="ph-field ph-span-two"><span>重新合成使用的音色</span><select data-cue-voice>${voiceOptions(item.voiceId, false)}</select></label><label class="ph-field"><span>表演标签</span><select data-cue-delivery ${tags.length ? '' : 'disabled'}>${tagOptions}</select></label>${speedField}</div><div class="ph-row"><button type="button" class="ph-btn ph-primary" data-regenerate-one>按以上参数重新生成</button>${sameSpeakerCount ? `<button type="button" class="ph-btn" data-regenerate-speaker>仅替换该角色音色 · ${sameSpeakerCount} 段</button>` : ''}</div><p class="ph-cue-scope">${isFish() ? '使用鱼声免费模型。调整段首语气会保留段内表演标签。' : '切换模型后请重新分轨。重新合成会消耗额度。'}</p>`;
         if (!sameItem) editor.scrollIntoView({ block: 'nearest' });
         return;
     }
@@ -223,7 +238,7 @@ function renderCueEditor() {
     const sameItem = editor.dataset.index === String(activeCueEditorIndex);
     editor.hidden = false;
     editor.dataset.index = String(activeCueEditorIndex);
-    editor.innerHTML = `<div class="ph-cue-editor-head"><div><strong>第 ${activeCueEditorIndex + 1} 段 · ${escapeHtml(item.speaker || '旁白')}</strong><small>${escapeHtml(item.text)}</small></div><button type="button" class="ph-cue-editor-close" data-cue-close aria-label="关闭调整">×</button></div>${item.error ? `<p class="ph-cue-error-detail">${escapeHtml(item.error)}</p>` : ''}<div class="ph-cue-params" aria-label="当前生成参数"><div><span>模型</span><strong>${escapeHtml(request.model)}</strong></div><div><span>类型</span><strong>${item.type === 'dialogue' ? '台词' : '旁白'}</strong></div><div><span>实际语速</span><strong>${Number(voiceSetting.speed).toFixed(2)}×</strong></div><div><span>音高</span><strong>${voiceSetting.pitch}（锁定）</strong></div><div><span>实际情绪</span><strong>${escapeHtml(actualEmotion)}</strong></div><div><span>音量</span><strong>${voiceSetting.vol}</strong></div></div><details class="ph-cue-request"><summary>导演分析与完整请求参数</summary><dl><div><dt>角色 / voice_id</dt><dd>${escapeHtml(item.speaker || '旁白')} / ${escapeHtml(voiceSetting.voice_id)}</dd></div><div><dt>导演情绪置信度</dt><dd>${escapeHtml(item.emotionConfidence || '—')}</dd></div><div><dt>导演强度</dt><dd>${escapeHtml(item.intensity ?? '—')}（分析值，不直接发送）</dd></div><div><dt>导演节奏</dt><dd>${escapeHtml(item.pace || '—')}</dd></div><div><dt>段落语速 × 全局语速</dt><dd>${Number(item.speed || 1).toFixed(2)} × ${Number(settings.tts.globalSpeed || 1).toFixed(2)} = ${Number(voiceSetting.speed).toFixed(2)}</dd></div><div><dt>拟声标签</dt><dd>${escapeHtml(effectLabels)}</dd></div><div><dt>语言 / 输出</dt><dd>${escapeHtml(request.language_boost)} / MP3 · 32kHz · 128kbps · 单声道</dd></div></dl><span>实际送入 MiniMax 的文本</span><pre>${escapeHtml(actualText)}</pre></details><div class="ph-grid-two ph-cue-controls"><label class="ph-field ph-span-two"><span>重新合成使用的音色</span><select data-cue-voice>${voiceOptions(item.voiceId, false)}</select></label><label class="ph-field"><span>情绪</span><select data-cue-emotion>${emotionOptions}</select></label><label class="ph-field"><span>段落语速</span><input data-cue-speed type="number" min="0.5" max="2" step="0.01" value="${Number(item.speed || 1).toFixed(2)}"></label><label class="ph-field"><span>音高</span><input type="number" value="0" disabled></label><label class="ph-field"><span>全局语速</span><input type="number" value="${Number(settings.tts.globalSpeed || 1).toFixed(2)}" disabled></label></div><div class="ph-row"><button type="button" class="ph-btn ph-primary" data-regenerate-one><i class="fa-solid fa-rotate"></i> 按以上参数重新生成</button>${sameSpeakerCount ? `<button type="button" class="ph-btn" data-regenerate-speaker><i class="fa-solid fa-user-pen"></i> 仅替换该角色音色 · ${sameSpeakerCount} 段</button>` : ''}</div><p class="ph-cue-scope">单段重生成会保存本段的音色、情绪和语速；替换角色只批量更换音色，不会把本段情绪或语速复制给其他台词。</p>`;
+    editor.innerHTML = `<div class="ph-cue-editor-head"><div><strong>第 ${activeCueEditorIndex + 1} 段 · ${escapeHtml(item.speaker || (item.type === 'dialogue' ? '未署名' : '旁白'))}</strong><small>${escapeHtml(item.text)}</small></div><button type="button" class="ph-cue-editor-close" data-cue-close aria-label="关闭调整">×</button></div>${item.error ? `<p class="ph-cue-error-detail">${escapeHtml(item.error)}</p>` : ''}<div class="ph-cue-params" aria-label="当前生成参数"><div><span>模型</span><strong>${escapeHtml(request.model)}</strong></div><div><span>类型</span><strong>${item.type === 'dialogue' ? '台词' : '旁白'}</strong></div><div><span>实际语速</span><strong>${Number(voiceSetting.speed).toFixed(2)}×</strong></div><div><span>音高</span><strong>${voiceSetting.pitch}（锁定）</strong></div><div><span>实际情绪</span><strong>${escapeHtml(actualEmotion)}</strong></div><div><span>音量</span><strong>${voiceSetting.vol}</strong></div></div><details class="ph-cue-request"><summary>导演分析与完整请求参数</summary><dl><div><dt>角色 / voice_id</dt><dd>${escapeHtml(item.speaker || (item.type === 'dialogue' ? '未署名' : '旁白'))} / ${escapeHtml(voiceSetting.voice_id)}</dd></div><div><dt>导演情绪置信度</dt><dd>${escapeHtml(item.emotionConfidence || '—')}</dd></div><div><dt>导演强度</dt><dd>${escapeHtml(item.intensity ?? '—')}（分析值，不直接发送）</dd></div><div><dt>导演节奏</dt><dd>${escapeHtml(item.pace || '—')}</dd></div><div><dt>段落语速 × 全局语速</dt><dd>${Number(item.speed || 1).toFixed(2)} × ${Number(settings.tts.globalSpeed || 1).toFixed(2)} = ${Number(voiceSetting.speed).toFixed(2)}</dd></div><div><dt>拟声标签</dt><dd>${escapeHtml(effectLabels)}</dd></div><div><dt>语言 / 输出</dt><dd>${escapeHtml(request.language_boost)} / MP3 · 32kHz · 128kbps · 单声道</dd></div></dl><span>实际送入 MiniMax 的文本</span><pre>${escapeHtml(actualText)}</pre></details><div class="ph-grid-two ph-cue-controls"><label class="ph-field ph-span-two"><span>重新合成使用的音色</span><select data-cue-voice>${voiceOptions(item.voiceId, false)}</select></label><label class="ph-field"><span>情绪</span><select data-cue-emotion>${emotionOptions}</select></label><label class="ph-field"><span>段落语速</span><input data-cue-speed type="number" min="0.5" max="2" step="0.01" value="${Number(item.speed || 1).toFixed(2)}"></label><label class="ph-field"><span>音高</span><input type="number" value="0" disabled></label><label class="ph-field"><span>全局语速</span><input type="number" value="${Number(settings.tts.globalSpeed || 1).toFixed(2)}" disabled></label></div><div class="ph-row"><button type="button" class="ph-btn ph-primary" data-regenerate-one><i class="fa-solid fa-rotate"></i> 按以上参数重新生成</button>${sameSpeakerCount ? `<button type="button" class="ph-btn" data-regenerate-speaker><i class="fa-solid fa-user-pen"></i> 仅替换该角色音色 · ${sameSpeakerCount} 段</button>` : ''}</div><p class="ph-cue-scope">单段重生成会保存本段的音色、情绪和语速；替换角色只批量更换音色，不会把本段情绪或语速复制给其他台词。</p>`;
     if (!sameItem) editor.scrollIntoView({ block: 'nearest' });
 }
 
@@ -349,8 +364,9 @@ async function processMessage(messageId, { forceDirector = false, autoPlay = tru
     }
     pipelineController?.abort();
     regenerationController?.abort();
-    pipelineController = new AbortController();
     setTarget(messageId);
+    pipelineController = new AbortController();
+    const { signal } = pipelineController;
     $id('ph_target_status').textContent = '正在本地切分…';
     const extracted = extractTaggedContent(message.mes, settings.contentTags);
     if (!extracted.text) {
@@ -374,10 +390,11 @@ async function processMessage(messageId, { forceDirector = false, autoPlay = tru
         if (!segments?.length) {
             $id('ph_target_status').textContent = `正在分轨 · ${local.length} 段…`;
             segments = await directSegments(local, activePreset(), knownSpeakers(message), {
-                signal: pipelineController.signal,
+                signal,
                 ttsModel: tts.model,
                 provider: tts.provider,
             });
+            signal.throwIfAborted();
             segments = applyVoices(segments, settings, getCardKey(message));
             metadata.playhouse.tracks[messageId] = {
                 segments: segments.map(segmentForMetadata),
@@ -399,7 +416,7 @@ async function processMessage(messageId, { forceDirector = false, autoPlay = tru
         let completed = 0;
         const results = await Promise.all(segments.map(async segment => {
             const result = await service.synthesizeSegment(segment, {
-                signal: pipelineController.signal,
+                signal,
                 onRetry: detail => {
                     const match = currentSegments.find(item => item.idx === segment.idx);
                     if (match) {
@@ -409,6 +426,7 @@ async function processMessage(messageId, { forceDirector = false, autoPlay = tru
                     }
                 },
             });
+            signal.throwIfAborted();
             completed++;
             $id('ph_target_status').textContent = `正在合成 · ${completed}/${segments.length}`;
             const matchIndex = currentSegments.findIndex(item => item.idx === result.idx);
@@ -416,6 +434,7 @@ async function processMessage(messageId, { forceDirector = false, autoPlay = tru
             renderSegments();
             return result;
         }));
+        signal.throwIfAborted();
         currentSegments = results;
         player.setQueue(results, settings.narrationMode);
         const failed = results.filter(item => item.error).length;
@@ -424,9 +443,9 @@ async function processMessage(messageId, { forceDirector = false, autoPlay = tru
             : `已就绪 · ${results.length}/${results.length} 段`;
         renderPlayer();
         if (settings.backgroundPlayback) await prepareBackgroundForCurrent();
-        if (autoPlay) await player.play();
+        if (autoPlay && !signal.aborted) await player.play();
     } catch (error) {
-        if (error.name === 'AbortError') return;
+        if (signal.aborted || error.name === 'AbortError') return;
         console.error('[梨园] 流水线失败', error);
         $id('ph_target_status').textContent = `失败 · ${error.message}`;
         toast('error', error.message);
@@ -462,6 +481,7 @@ async function regenerateSegments(indices, { voiceId = '', overrides = null, rea
     if (!unique.length) return;
     regenerationController?.abort();
     regenerationController = new AbortController();
+    const { signal } = regenerationController;
     player.pause();
     for (const index of unique) {
         const item = currentSegments[index];
@@ -483,19 +503,21 @@ async function regenerateSegments(indices, { voiceId = '', overrides = null, rea
         const results = await Promise.all(unique.map(async index => {
             const item = currentSegments[index];
             const result = await service.synthesizeSegment(item, {
-                signal: regenerationController.signal,
+                signal,
                 force: true,
                 onRetry: detail => {
                     item.retryMessage = retryStatusMessage(detail);
                     renderSegments();
                 },
             });
+            signal.throwIfAborted();
             currentSegments[index] = result;
             completed++;
             $id('ph_target_status').textContent = `${reason} · ${completed}/${unique.length}`;
             renderSegments();
             return result;
         }));
+        signal.throwIfAborted();
         player.replaceItems(currentSegments);
         const failures = results.filter(item => item.error).length;
         $id('ph_target_status').textContent = failures
@@ -520,7 +542,7 @@ function selectedCueVoice() {
 
 function selectedCueParameters() {
     const editor = $id('ph_cue_editor');
-    if (settings.tts.provider === 'elevenlabs') {
+    if (isFish() || settings.tts.provider === 'elevenlabs') {
         const parameters = { deliveryTag: editor.querySelector('[data-cue-delivery]')?.value || '' };
         if (editor.querySelector('[data-cue-speed]')) parameters.speed = editor.querySelector('[data-cue-speed]').value;
         return parameters;
@@ -633,8 +655,8 @@ async function synthesizeAndPlayPreview(segment) {
     const generation = ++previewGeneration;
     const service = new TtsService(ttsSettings(), cache);
     const result = await service.synthesizeSegment(segment);
-    if (result.error) throw new Error(result.error);
     if (generation !== previewGeneration) return result;
+    if (result.error) throw new Error(result.error);
     previewActive = true;
     player.setQueue([result], 'full');
     renderPlayer();
@@ -691,9 +713,16 @@ function renderVoiceBank() {
     $id('ph_voice_provider_label').textContent = ttsName();
     $id('ph_import_eleven_voices').hidden = settings.tts.provider !== 'elevenlabs';
     $id('ph_clone_voice_group').hidden = settings.tts.provider === 'elevenlabs';
-    const builtinIds = new Set(cloneDefaults().voiceBank.map(voice => voice.voiceId));
+    $id('ph_fish_bank').hidden = !isFish();
+    $id('ph_fish_clone_hint').hidden = !isFish();
+    $id('ph_clone_provider').textContent = ttsName();
+    $id('ph_voice_id').placeholder = isFish() ? 'Model ID 或鱼声音色链接' : '';
+    for (const id of ['ph_clone_voice_id', 'ph_clone_denoise', 'ph_clone_normalize', 'ph_clone_activate']) {
+        $id(id).closest('label').hidden = isFish();
+    }
+    const builtinIds = new Set(isFish() ? ['default'] : cloneDefaults().voiceBank.map(voice => voice.voiceId));
     const entries = voiceProfile().voiceBank.map((voice, index) => ({ voice, index }));
-    const renderCards = list => list.map(({ voice, index }) => `<div class="ph-card"><div><strong>${escapeHtml(voice.label || voice.voiceId)}</strong><small>${escapeHtml([voice.gender, voice.ageTag, voice.toneTag, voice.voiceId].filter(Boolean).join(' · '))}</small></div><button type="button" data-preview-voice="${index}" aria-label="试听"><i class="fa-solid fa-play"></i></button><button type="button" data-remove-voice="${index}" aria-label="删除"><i class="fa-solid fa-trash"></i></button></div>`).join('');
+    const renderCards = list => list.map(({ voice, index }) => `<div class="ph-card"><div><strong>${escapeHtml(voice.label || voice.voiceId)}</strong><small>${escapeHtml([voice.gender, voice.ageTag, voice.toneTag, voice.voiceId].filter(Boolean).join(' · '))}</small></div><button type="button" data-preview-voice="${index}" aria-label="试听"><i class="fa-solid fa-play"></i></button><button type="button" ${isFish() && voice.voiceId === 'default' ? 'hidden' : ''} data-remove-voice="${index}" aria-label="删除"><i class="fa-solid fa-trash"></i></button></div>`).join('');
     const mine = entries.filter(({ voice }) => !builtinIds.has(voice.voiceId));
     const builtin = entries.filter(({ voice }) => builtinIds.has(voice.voiceId));
     $id('ph_voice_list').innerHTML = `<details class="ph-voice-section" open><summary>我的音色 <span>${mine.length} 个</span></summary><div>${renderCards(mine) || '<p class="ph-hint">还没有克隆或手动添加的音色。</p>'}</div></details><details class="ph-voice-section"><summary>插件内置音色 <span>${builtin.length} 个</span></summary><div>${renderCards(builtin) || '<p class="ph-hint">没有内置音色。</p>'}</div></details>`;
@@ -761,7 +790,10 @@ function renderSettings() {
     renderPreset();
     $id('ph_tts_provider').value = settings.tts.provider;
     $id('ph_tts_provider_summary').textContent = ttsName();
-    $id('ph_minimax_fields').hidden = settings.tts.provider === 'elevenlabs';
+    $id('ph_minimax_fields').hidden = settings.tts.provider !== 'minimax';
+    $id('ph_fish_fields').hidden = !isFish();
+    $id('ph_fish_key').value = settings.tts.fish.apiKey;
+    $id('ph_concurrency').max = isFish() ? '5' : '8';
     $id('ph_eleven_fields').hidden = settings.tts.provider !== 'elevenlabs';
     $id('ph_tts_url').value = settings.tts.baseUrl;
     $id('ph_tts_key').value = settings.tts.apiKey;
@@ -825,8 +857,10 @@ function persistPresetForm() {
 
 function persistTtsForm() {
     const eleven = settings.tts.provider === 'elevenlabs';
-    const target = eleven ? settings.tts.elevenlabs : settings.tts;
-    if (eleven) {
+    const target = isFish() ? settings.tts.fish : eleven ? settings.tts.elevenlabs : settings.tts;
+    if (isFish()) {
+        target.apiKey = $id('ph_fish_key').value.trim();
+    } else if (eleven) {
         target.baseUrl = $id('ph_eleven_url').value.trim();
         target.apiKey = $id('ph_eleven_key').value.trim();
         target.model = ELEVENLABS_MODELS.includes($id('ph_eleven_model').value)
@@ -839,7 +873,8 @@ function persistTtsForm() {
         target.groupId = $id('ph_tts_group').value.trim();
         target.model = $id('ph_tts_model').value;
     }
-    target.concurrency = clamp($id('ph_concurrency').value, 1, 8, eleven ? 2 : 3);
+    target.concurrency = Math.floor(clamp($id('ph_concurrency').value, 1, isFish() ? 5 : 8, eleven || isFish() ? 2 : 3));
+    $id('ph_concurrency').value = target.concurrency;
     saveSettings();
 }
 
@@ -934,17 +969,27 @@ function saveBindingMain() {
     saveSettings();
 }
 
+function resetVoiceUpload() {
+    cloneController?.abort();
+    $id('ph_clone_file').value = '';
+    $id('ph_clone_consent').checked = false;
+    setCloneStatus('等待选择音频');
+}
+
 async function cloneVoiceFromForm() {
+    const fish = isFish();
+    const profile = voiceProfile();
+    const title = $id('ph_clone_label').value.trim();
     const file = $id('ph_clone_file').files?.[0];
     const button = $id('ph_clone_voice');
     if (!$id('ph_clone_consent').checked) return toast('warning', '请先确认已获得声音本人的许可');
     let voiceId;
     try {
-        voiceId = validateVoiceId($id('ph_clone_voice_id').value);
+        voiceId = fish ? '' : validateVoiceId($id('ph_clone_voice_id').value);
         validateCloneFile(file);
         if (voiceProfile().voiceBank.some(voice => voice.voiceId === voiceId)) throw new Error('这个 Voice ID 已经在音色库里');
         persistTtsForm();
-        assertSecureUrl(settings.tts.baseUrl);
+        assertSecureUrl(ttsSettings().baseUrl);
     } catch (error) {
         setCloneStatus(error.message, 'error');
         return toast('error', error.message);
@@ -954,33 +999,35 @@ async function cloneVoiceFromForm() {
     button.disabled = true;
     button.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> 正在克隆…';
     try {
-        const service = new VoiceCloneService(settings.tts);
-        const result = await service.create(file, {
-            voiceId,
-            noiseReduction: $id('ph_clone_denoise').checked,
-            volumeNormalization: $id('ph_clone_normalize').checked,
-        }, {
-            signal: cloneController.signal,
-            onProgress: message => setCloneStatus(message, 'working'),
-        });
+        const options = { signal: cloneController.signal, onProgress: message => setCloneStatus(message, 'working') };
+        const result = fish
+            ? await cloneFishVoice(settings.tts.fish.apiKey, file, title, options)
+            : await new VoiceCloneService(settings.tts).create(file, {
+                voiceId,
+                noiseReduction: $id('ph_clone_denoise').checked,
+                volumeNormalization: $id('ph_clone_normalize').checked,
+            }, options);
+        options.signal.throwIfAborted();
+        voiceId = result.voiceId;
         const voice = {
             voiceId: result.voiceId,
-            label: $id('ph_clone_label').value.trim() || result.voiceId,
+            label: title || result.voiceId,
             gender: $id('ph_clone_gender').value,
             ageTag: $id('ph_clone_age').value,
             toneTag: $id('ph_clone_tone').value.trim() || 'unknown',
-            note: 'MiniMax 克隆音色',
+            note: fish ? '鱼声私有音色' : 'MiniMax 克隆音色',
         };
-        voiceProfile().voiceBank.push(voice);
+        if (!profile.voiceBank.some(item => item.voiceId === voiceId)) profile.voiceBank.push(voice);
         saveSettings();
         let activated = false;
-        if ($id('ph_clone_activate').checked) {
+        if (!fish && $id('ph_clone_activate').checked) {
             setCloneStatus('音色创建成功，正在合成一句以激活…', 'working');
             try {
                 await synthesizeAndPlayPreview({ idx: 0, type: 'dialogue', speaker: voice.label, text: '你好，我是梨园新加入的声音。', voiceId, speed: 1, emotion: 'calm' });
             } catch (error) {
                 throw new Error(`音色已创建并入库，但激活试听失败：${error.message}`);
             }
+            options.signal.throwIfAborted();
             activated = true;
         }
         for (const id of ['ph_clone_voice_id', 'ph_clone_label']) $id(id).value = '';
@@ -988,10 +1035,11 @@ async function cloneVoiceFromForm() {
         $id('ph_clone_file').value = '';
         $id('ph_clone_consent').checked = false;
         renderVoiceBank();
+        renderBindings();
         setCloneStatus(`“${voice.label}”已创建、加入音色库${activated ? '并激活' : ''}`, 'success');
         toast('success', `音色 ${voice.voiceId} 已加入音色库`);
     } catch (error) {
-        if (error.name !== 'AbortError') {
+        if (!cloneController.signal.aborted && error.name !== 'AbortError') {
             const alreadyCreated = voiceProfile().voiceBank.some(voice => voice.voiceId === voiceId);
             const message = alreadyCreated ? `${error.message}；音色已保留在音色库，可稍后点试听完成激活` : error.message;
             setCloneStatus(message, alreadyCreated ? 'success' : 'error');
@@ -1180,7 +1228,7 @@ function bindEvents() {
         } catch (error) { toast('error', error.message); }
     });
 
-    for (const id of ['ph_tts_url', 'ph_tts_key', 'ph_tts_group', 'ph_tts_model', 'ph_concurrency']) {
+    for (const id of ['ph_tts_url', 'ph_tts_key', 'ph_tts_group', 'ph_tts_model', 'ph_concurrency', 'ph_fish_key']) {
         $id(id).addEventListener('change', () => {
             const previousModel = settings.tts.model;
             persistTtsForm();
@@ -1198,11 +1246,33 @@ function bindEvents() {
     }
     $id('ph_tts_provider').addEventListener('change', event => {
         persistTtsForm();
-        settings.tts.provider = event.target.value === 'elevenlabs' ? 'elevenlabs' : 'minimax';
+        resetVoiceUpload();
+        settings.tts.provider = ['elevenlabs', 'fish'].includes(event.target.value) ? event.target.value : 'minimax';
+        $id('ph_voice_id').value = '';
         clearRuntimeSpeakerMap();
         saveSettings();
         clearActiveTrack();
         renderSettings();
+    });
+    $id('ph_import_fish_voices').addEventListener('click', async event => {
+        if (!isFish()) return;
+        const button = event.currentTarget;
+        button.disabled = true;
+        persistTtsForm();
+        const key = settings.tts.fish.apiKey;
+        try {
+            const voices = await listFishVoices(key);
+            if (!isFish() || key !== settings.tts.fish.apiKey) return;
+            const profile = voiceProfile();
+            const known = new Set(profile.voiceBank.map(voice => voice.voiceId));
+            const incoming = voices.filter(voice => !known.has(voice.voiceId));
+            profile.voiceBank.push(...incoming);
+            saveSettings();
+            renderVoiceBank();
+            renderBindings();
+            toast('success', `共 ${voices.length} 个就绪音色，新增 ${incoming.length} 个`);
+        } catch (error) { toast('error', error.message); }
+        finally { button.disabled = false; }
     });
     $id('ph_import_eleven_voices').addEventListener('click', async () => {
         const button = $id('ph_import_eleven_voices');
@@ -1242,7 +1312,9 @@ function bindEvents() {
         binding?.extras?.splice(Number(button.dataset.removeExtra), 1); clearRuntimeSpeakerMap(); saveSettings(); renderBindings();
     });
     $id('ph_add_voice').addEventListener('click', () => {
-        const voiceId = $id('ph_voice_id').value.trim();
+        const input = $id('ph_voice_id').value.trim();
+        const voiceId = isFish() ? fishVoiceId(input) : input;
+        if (isFish() && !voiceId) return toast('warning', '请填写鱼声音色 ID 或音色详情链接');
         if (!voiceId) return toast('warning', 'Voice ID 不能为空');
         if (voiceProfile().voiceBank.some(voice => voice.voiceId === voiceId)) return toast('warning', '这个 Voice ID 已经在库里');
         voiceProfile().voiceBank.push({ voiceId, label: $id('ph_voice_label').value.trim() || voiceId, gender: $id('ph_voice_gender').value, ageTag: $id('ph_voice_age').value, toneTag: $id('ph_voice_tone').value.trim() || 'unknown', note: $id('ph_voice_note').value.trim() });
@@ -1281,7 +1353,12 @@ function bindEvents() {
             voiceProfile().voiceBank.splice(Number(remove.dataset.removeVoice), 1);
             for (const pool of Object.values(voiceProfile().fuzzyPools)) while (pool.includes(voice.voiceId)) pool.splice(pool.indexOf(voice.voiceId), 1);
             if (voiceProfile().narratorVoiceId === voice.voiceId) voiceProfile().narratorVoiceId = '';
-            if (voiceProfile().fallbackVoiceId === voice.voiceId) voiceProfile().fallbackVoiceId = '';
+            if (voiceProfile().fallbackVoiceId === voice.voiceId) voiceProfile().fallbackVoiceId = isFish() ? 'default' : '';
+            for (const binding of Object.values(voiceProfile().bindings)) {
+                if (binding.main?.voiceId === voice.voiceId) binding.main = null;
+                if (binding.narrator === voice.voiceId) binding.narrator = '';
+                binding.extras = (binding.extras ?? []).filter(item => item.voiceId !== voice.voiceId);
+            }
             clearRuntimeSpeakerMap(); saveSettings(); renderSettings();
         }
     });
@@ -1293,7 +1370,7 @@ function bindEvents() {
     });
     $id('ph_save_voice_defaults').addEventListener('click', () => { persistVoiceDefaults(); saved('自动分组池'); });
     $id('ph_narrator').addEventListener('change', event => { voiceProfile().narratorVoiceId = event.target.value; saveSettings(); });
-    $id('ph_fallback').addEventListener('change', event => { voiceProfile().fallbackVoiceId = event.target.value; saveSettings(); });
+    $id('ph_fallback').addEventListener('change', event => { voiceProfile().fallbackVoiceId = event.target.value; clearRuntimeSpeakerMap(); saveSettings(); });
     $id('ph_cache_enabled').addEventListener('change', async event => { settings.cache.enabled = event.target.checked; cache.enabled = settings.cache.enabled; if (cache.enabled && !cache.db) await cache.init(); await updateCacheUsage(); saveSettings(); });
     $id('ph_cache_max').addEventListener('change', event => { settings.cache.maxMB = clamp(event.target.value, 10, 2000, 200); cache.maxMB = settings.cache.maxMB; void cache.evict(); saveSettings(); });
     $id('ph_cache_cleanup_mode').addEventListener('change', () => { renderCacheCleanupMode(); persistCacheForm(); });
@@ -1353,6 +1430,7 @@ function exportSettings() {
     for (const preset of safe.apiPresets) preset.apiKey = '';
     safe.tts.apiKey = '';
     safe.tts.elevenlabs.apiKey = '';
+    safe.tts.fish.apiKey = '';
     const blob = new Blob([`// 梨园配置分享包：API Key 已清空，请导入后自行填写。\n${JSON.stringify(safe, null, 2)}`], { type: 'application/json' });
     const href = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
@@ -1390,27 +1468,33 @@ async function importSettings(event) {
         const elevenKey = settings.tts.elevenlabs.apiKey;
         settings.tts = {
             ...settings.tts, ...(incoming.tts ?? {}), apiKey: minimaxKey,
-            provider: incoming.tts?.provider === 'elevenlabs' ? 'elevenlabs' : settings.tts.provider,
+            provider: ['fish', 'minimax', 'elevenlabs'].includes(incoming.tts?.provider) ? incoming.tts.provider : settings.tts.provider,
+            baseUrl: minimaxKey ? settings.tts.baseUrl : incoming.tts?.baseUrl || settings.tts.baseUrl,
+            fish: { apiKey: settings.tts.fish.apiKey, concurrency: incoming.tts?.fish?.concurrency ?? settings.tts.fish.concurrency },
             elevenlabs: {
                 ...settings.tts.elevenlabs, ...(incoming.tts?.elevenlabs ?? {}), apiKey: elevenKey,
+                baseUrl: elevenKey ? settings.tts.elevenlabs.baseUrl : incoming.tts?.elevenlabs?.baseUrl || settings.tts.elevenlabs.baseUrl,
             },
         };
         settings.bindings = { ...settings.bindings, ...(incoming.bindings ?? {}) };
         settings.fuzzyPools = { ...settings.fuzzyPools, ...(incoming.fuzzyPools ?? {}) };
         if (incoming.narratorVoiceId) settings.narratorVoiceId = incoming.narratorVoiceId;
         if (incoming.fallbackVoiceId) settings.fallbackVoiceId = incoming.fallbackVoiceId;
-        const incomingEleven = incoming.elevenLabsVoices ?? {};
-        const existingEleven = settings.elevenLabsVoices;
-        const elevenBank = new Map(existingEleven.voiceBank.map(voice => [voice.voiceId, voice]));
-        for (const voice of incomingEleven.voiceBank ?? []) if (voice?.voiceId && !elevenBank.has(voice.voiceId)) elevenBank.set(voice.voiceId, voice);
-        settings.elevenLabsVoices = {
-            ...existingEleven,
-            voiceBank: [...elevenBank.values()],
-            fuzzyPools: { ...existingEleven.fuzzyPools, ...(incomingEleven.fuzzyPools ?? {}) },
-            bindings: { ...existingEleven.bindings, ...(incomingEleven.bindings ?? {}) },
-            narratorVoiceId: incomingEleven.narratorVoiceId || existingEleven.narratorVoiceId,
-            fallbackVoiceId: incomingEleven.fallbackVoiceId || existingEleven.fallbackVoiceId,
-        };
+        for (const name of ['elevenLabsVoices', 'fishVoices']) {
+            const src = incoming[name] ?? {};
+            const dest = settings[name];
+            const bank = new Map(dest.voiceBank.map(voice => [voice.voiceId, voice]));
+            for (const voice of src.voiceBank ?? []) {
+                if (voice?.voiceId && !bank.has(voice.voiceId)) bank.set(voice.voiceId, voice);
+            }
+            dest.voiceBank = [...bank.values()];
+            dest.fuzzyPools = { ...dest.fuzzyPools, ...src.fuzzyPools };
+            dest.bindings = { ...dest.bindings, ...src.bindings };
+            if (bank.has(src.narratorVoiceId)) dest.narratorVoiceId = src.narratorVoiceId;
+            if (bank.has(src.fallbackVoiceId)) dest.fallbackVoiceId = src.fallbackVoiceId;
+        }
+        resetVoiceUpload();
+        clearActiveTrack();
         clearRuntimeSpeakerMap();
         player.setBackgroundEnabled(settings.backgroundPlayback);
         player.setGaps(settings.gapMs);
@@ -1446,11 +1530,13 @@ function attachSillyTavernEvents() {
     ctx.eventSource.on(ctx.eventTypes.MESSAGE_EDITED, messageId => {
         const tracks = ctx.chatMetadata?.playhouse?.tracks;
         if (tracks) delete tracks[messageId];
-        if (Number(messageId) === targetMessageId) { regenerationController?.abort(); activeCueEditorIndex = -1; currentSegments = []; player.setQueue([], settings.narrationMode); renderTarget(); }
+        if (Number(messageId) === targetMessageId) clearActiveTrack();
         ctx.saveMetadataDebounced?.();
     });
     ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, () => {
-        pipelineController?.abort(); regenerationController?.abort(); activeCueEditorIndex = -1; player.setQueue([], settings.narrationMode); clearRuntimeSpeakerMap(); currentSegments = []; targetMessageId = -1;
+        clearRuntimeSpeakerMap();
+        targetMessageId = -1;
+        clearActiveTrack();
         setTimeout(() => { const ids = getAiMessageIds(); addAllMessageButtons(); setTarget(ids[ids.length - 1]); }, 0);
     });
 }
@@ -1470,9 +1556,23 @@ async function init() {
     setTarget(ids[ids.length - 1]);
     renderSettings();
     renderPlayer();
-    messageObserver = new MutationObserver(addAllMessageButtons);
+    // Streaming text and playback highlights also mutate #chat. Only inspect added message controls.
+    messageObserver = new MutationObserver(records => {
+        const ids = new Set();
+        for (const record of records) {
+            for (const node of record.addedNodes) {
+                if (node.nodeType !== 1) continue;
+                const controls = node.matches('.mes_buttons') ? [node] : node.querySelectorAll('.mes_buttons');
+                for (const control of controls) {
+                    const id = control.closest('.mes[mesid]')?.getAttribute('mesid');
+                    if (id != null) ids.add(id);
+                }
+            }
+        }
+        for (const id of ids) addMessageButton(id);
+    });
     messageObserver.observe($id('chat'), { childList: true, subtree: true });
-    console.info('[梨园·PlayHouse] v0.6.0 已加载');
+    console.info('[梨园·PlayHouse] v0.7.0 已加载');
 }
 
 jQuery(init);

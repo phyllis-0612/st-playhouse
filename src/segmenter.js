@@ -85,7 +85,7 @@ function splitByQuotesAndActions(text) {
 
 function splitLongPiece(piece, maxChars) {
     if (piece.text.length <= maxChars) return [piece];
-    const sentences = piece.text.match(/[^。！？!?；;\n]+[。！？!?；;\n]?/g) ?? [piece.text];
+    const sentences = piece.text.match(/[^。！？!?；;\n]+[。！？!?；;\n]*|[。！？!?；;\n]+/g) ?? [piece.text];
     const result = [];
     let buffer = '';
     const flush = () => {
@@ -116,7 +116,7 @@ export function segmentText(input, { maxChars = 400 } = {}) {
         const text = piece.text.replace(/^\s+|\s+$/g, '');
         if (!text || !/[\p{L}\p{N}]/u.test(text)) continue;
         const previous = merged[merged.length - 1];
-        if (previous?.type === piece.type) previous.text = `${previous.text}${/^[，。！？!?；;：:、]/.test(text) ? '' : ' '}${text}`;
+        if (piece.type === 'narration' && previous?.type === piece.type) previous.text = `${previous.text}${/^[，。！？!?；;：:、]/.test(text) ? '' : ' '}${text}`;
         else merged.push({ type: piece.type, text });
     }
     return merged

@@ -58,13 +58,22 @@ export function supportsElevenLabsTags(model) {
     return ['eleven_v4', 'eleven_v4_turbo', 'eleven_v3'].includes(model);
 }
 
+export const FISH_API = 'https://api.fish.audio';
+export const FISH_MODEL = 's3-pro-free';
+
 export function activeTtsSettings(settings) {
+    if (settings.tts.provider === 'fish') {
+        const { apiKey, concurrency } = settings.tts.fish;
+        return { provider: 'fish', baseUrl: FISH_API, model: FISH_MODEL, apiKey,
+            concurrency: Math.min(5, Math.max(1, Math.floor(concurrency) || 2)), globalSpeed: settings.tts.globalSpeed };
+    }
     return settings.tts.provider === 'elevenlabs'
         ? { ...settings.tts.elevenlabs, provider: 'elevenlabs', globalSpeed: settings.tts.globalSpeed }
         : { ...settings.tts, provider: 'minimax' };
 }
 
 export function activeVoiceProfile(settings) {
+    if (settings.tts.provider === 'fish') return settings.fishVoices;
     return settings.tts.provider === 'elevenlabs' ? settings.elevenLabsVoices : settings;
 }
 
@@ -123,6 +132,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
         model: 'speech-2.8-hd',
         concurrency: 3,
         globalSpeed: 1,
+        fish: { apiKey: '', concurrency: 2 },
         elevenlabs: {
             baseUrl: 'https://api.elevenlabs.io',
             apiKey: '',
@@ -132,6 +142,13 @@ export const DEFAULT_SETTINGS = Object.freeze({
             similarityBoost: 0.75,
             concurrency: 2,
         },
+    },
+    fishVoices: {
+        voiceBank: [{ voiceId: 'default', label: '鱼声默认音色', gender: 'unknown', ageTag: 'unknown', toneTag: 'unknown' }],
+        fuzzyPools: {},
+        narratorVoiceId: '',
+        fallbackVoiceId: 'default',
+        bindings: {},
     },
     elevenLabsVoices: {
         voiceBank: [],

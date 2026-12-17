@@ -34,7 +34,7 @@ export function joinApiUrl(baseUrl, path) {
 export function escapeHtml(value) {
     const node = document.createElement('div');
     node.textContent = String(value ?? '');
-    return node.innerHTML;
+    return node.innerHTML.replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 }
 
 export function mergeDefaults(target, defaults) {

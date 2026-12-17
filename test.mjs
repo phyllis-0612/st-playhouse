@@ -1,3 +1,4 @@
+import { cloneFishVoice, fishVoiceId, listFishVoices } from './src/fish.js';
 import assert from 'node:assert/strict';
 import { extractTaggedContent, parseContentTags, segmentText } from './src/segmenter.js';
 import { __test as directorTest, applySoundEffects, directSegments, normalizeDirectorResult } from './src/director.js';
@@ -385,5 +386,114 @@ assert.match(styleSource, /background-color: var\(--ph-control-bg\) !important/)
 assert.match(styleSource, /-webkit-text-fill-color: var\(--ph-control-fg\)/);
 assert.match(styleSource, /input:-webkit-autofill/);
 
-console.log('梨园纯模块测试通过');
 
+// Adjacent quoted turns must remain assignable to different speakers.
+assert.deepEqual(segmentText('“在吗？”“在。”').map(item => item.text), ['在吗？', '在。']);
+assert.equal(segmentText('快走！！快走！', { maxChars: 4 }).map(item => item.text).join(''), '快走！！快走！');
+assert.match(panelSource, /id="ph_fish_key" type="password"/);
+assert.match(indexSource, /safe\.tts\.fish\.apiKey = ''/);
+const fishSettings = cloneDefaults();
+fishSettings.tts.provider = 'fish';
+Object.assign(fishSettings.tts.fish, { apiKey: 'fish-test', model: 's3-pro', baseUrl: 'https://invalid.example', concurrency: 8 });
+const fishConfig = activeTtsSettings(fishSettings);
+assert.equal(fishConfig.model, 's3-pro-free');
+assert.equal(fishConfig.concurrency, 5);
+assert.equal(fishConfig.baseUrl, 'https://api.fish.audio');
+assert.equal(activeVoiceProfile(fishSettings), fishSettings.fishVoices);
+assert.equal(applyVoices([{ type: 'dialogue', voiceOverride: 'alien' }], fishSettings)[0].voiceId, 'default');
+assert.equal(fishVoiceId('https://fish.audio/m/0123456789abcdef0123456789abcdef/?x=1'), '0123456789abcdef0123456789abcdef');
+assert.equal(fishVoiceId('https://example.org/m/no'), '');
+const fishPrompt = directorTest.directorPrompt([], fishConfig.model, 'fish');
+assert.match(fishPrompt, /wrap/);
+assert.doesNotMatch(fishPrompt, /ElevenLabs|MiniMax/);
+const fishSegment = { idx: 0, type: 'dialogue', text: '过来。只告诉你。' };
+const fishDirection = {
+    idx: 0, type: 'dialogue', speaker: '素弦', deliveryTag: 'playful',
+    effects: [
+        { tag: 'invalid', position: 'before', anchor: '过来' },
+        { tag: 'whisper', position: 'wrap', anchor: '只告诉你' },
+        { tag: 'emphasis', position: 'wrap', anchor: '告诉' },
+        { tag: 'laughs', position: 'after', anchor: '。' },
+    ],
+};
+const fishOptions = { provider: 'fish', ttsModel: fishConfig.model };
+const fishLine = normalizeDirectorResult([fishSegment], [fishDirection], fishOptions)[0];
+assert.equal(fishLine.effects.length, 1);
+assert.equal(fishLine.ttsText, '[playful] 过来。<whisper>只告诉你</whisper>。');
+assert.equal(buildTtsBody({ ...fishLine, ttsText: '篡改', deliveryTag: 'gently' }, fishConfig).text, '[gently] 过来。<whisper>只告诉你</whisper>。');
+for (const override of [{ type: 'narration' }, { emotionConfidence: 'low' }]) {
+    const [plain] = normalizeDirectorResult([fishSegment], [{ ...fishDirection, ...override }], fishOptions);
+    assert.equal(plain.ttsText, fishSegment.text);
+    assert.equal(plain.deliveryTag, '');
+}
+const previousFetch = globalThis.fetch;
+try {
+    const json = (data, status = 200) => Response.json(data, { status });
+    let calls = 0;
+    globalThis.fetch = async (url, options) => {
+        calls++;
+        assert.equal(url, 'https://api.fish.audio/v1/tts');
+        assert.equal(options.headers.model, 's3-pro-free');
+        assert.equal(options.headers.Authorization, 'Bearer fish-test');
+        assert.deepEqual(JSON.parse(options.body), { text: fishLine.ttsText, format: 'mp3', prosody: { speed: 1 } });
+        if (calls === 1) return json({ message: 'concurrency_exceeded' }, 429);
+        return new Response(new Uint8Array([1, 2, 3]), { headers: { 'Content-Type': 'audio/mpeg' } });
+    };
+    const store = new Map();
+    const fishService = new TtsService(fishConfig, { get: key => store.get(key), put: (key, blob) => store.set(key, blob) }, { retryDelays: [0] });
+    const audio = await fishService.synthesizeSegment(fishLine);
+    assert.equal(audio.attempts, 2);
+    assert.equal(audio.blob.type, 'audio/mpeg');
+    assert.equal(fishService.effectiveConcurrency, 2);
+    assert.equal((await fishService.synthesizeSegment(fishLine)).cached, true);
+    assert.equal(calls, 2);
+    assert.notEqual(audio.audioKey, await fishService.keyFor({ ...fishLine, voiceId: 'id-2' }));
+    assert.notEqual(audio.audioKey, await fishService.keyFor({ ...fishLine, deliveryTag: '' }));
+    assert.equal(buildTtsBody({ ...fishLine, voiceId: 'id-2' }, fishConfig).reference_id, 'id-2');
+    const invalid = await new TtsService({ ...fishConfig, model: 's3-pro' }, null).synthesizeSegment(fishLine);
+    assert.match(invalid.error, /仅允许/);
+    assert.equal(calls, 2);
+    globalThis.fetch = async () => json({ message: 'no credit' }, 402);
+    const rejected = await fishService.synthesizeSegment(fishLine, { force: true });
+    assert.equal(rejected.errorKind, 'quota');
+    assert.equal(rejected.attempts, 1);
+    let blockedCalls = 0;
+    globalThis.fetch = async () => { blockedCalls++; return json({ message: 'invalid key' }, 401); };
+    const blocked = new TtsService({ ...fishConfig, concurrency: 1 }, null);
+    const failures = await blocked.synthesizeAll([fishLine, fishLine, fishLine]);
+    assert.equal(blockedCalls, 1);
+    assert(failures.every(line => line.errorKind === 'auth'));
+    const ready = { type: 'tts', _id: 'voice-1', title: '声线', state: 'trained' };
+    globalThis.fetch = async url => {
+        assert.match(url, /self=true/);
+        return json({ items: [ready, { ...ready, state: 'failed', _id: 'bad' }], has_more: url.endsWith('=1') });
+    };
+    assert.deepEqual((await listFishVoices('test')).map(v => v.voiceId), ['voice-1']);
+    globalThis.fetch = async (url, options) => {
+        if (options.method === 'POST') {
+            assert.equal(url, 'https://api.fish.audio/model');
+            assert.equal(options.body.get('visibility'), 'private');
+            assert.equal(options.body.get('train_mode'), 'fast');
+            assert.equal(options.body.get('voices').name, 'voice.wav');
+            return json({ ...ready, state: 'training' });
+        }
+        assert.equal(url, 'https://api.fish.audio/model/voice-1');
+        return json(ready);
+    };
+    const sample = new File(['mock'], 'voice.wav');
+    assert.deepEqual(await cloneFishVoice('test', sample, '声线', { interval: 0 }), { voiceId: 'voice-1' });
+    globalThis.fetch = async () => json({ ...ready, state: 'failed' });
+    await assert.rejects(cloneFishVoice('test', sample, '声线', {}), /训练失败/);
+    calls = 0;
+    globalThis.fetch = async () => {
+        calls++;
+        const segments = calls === 1 ? [] : [fishDirection];
+        return json({ choices: [{ message: { content: JSON.stringify({ segments }) } }] });
+    };
+    const [fixed] = await directSegments([fishSegment], { apiKey: 'key', baseUrl: 'https://example.org', model: 'test' }, [], fishOptions);
+    assert.equal(calls, 2);
+    assert.equal(fixed.speaker, '素弦');
+} finally {
+    globalThis.fetch = previousFetch;
+}
+console.log('梨园纯模块测试通过');

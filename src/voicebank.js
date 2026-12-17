@@ -35,7 +35,7 @@ export function resolveVoice(segment, settings, cardKey = '') {
     }
     const speaker = segment.speaker || 'unknown';
     const sessionKey = `${settings.tts.provider}::${cardKey}::${speaker}`;
-    if (sessionSpeakerMap.has(sessionKey)) return sessionSpeakerMap.get(sessionKey);
+    if (valid(sessionSpeakerMap.get(sessionKey))) return sessionSpeakerMap.get(sessionKey);
     const exact = [binding.main, ...(binding.extras ?? [])].find(item => item?.speaker === speaker)?.voiceId;
     let voiceId = valid(exact);
     if (!voiceId) {
@@ -54,7 +54,7 @@ export function applyVoices(segments, settings, cardKey = '') {
     const available = new Set(activeVoiceProfile(settings).voiceBank.map(voice => voice.voiceId));
     return segments.map(segment => ({
         ...segment,
-        voiceId: (settings.tts.provider !== 'elevenlabs' && segment.voiceOverride)
+        voiceId: (settings.tts.provider === 'minimax' && segment.voiceOverride)
             || (available.has(segment.voiceOverride) ? segment.voiceOverride : resolveVoice(segment, settings, cardKey)),
     }));
 }
